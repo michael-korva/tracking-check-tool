@@ -1,0 +1,172 @@
+# Tracking check on every pull request. Copy to .github/workflows/tracking-check.yml.
+#
+# What it does: reads the pull request's code (about a minute), finds tracking the change breaks (product
+# analytics, conversions, A/B exposure, error reports) and comments only when it finds something. When it
+# finds a break it writes the fix (at most 2 per run), checks that the fix changes only tracking lines, and
+# posts it as a one-click suggestion on the diff; a fix that would change the app's own code is listed as
+# "Needs manual fix", with how and where. A clean pull request gets no comment and no fix writing.
+# Reply `/fix` to try again after new commits (github/tracking-commands.yml).
+# With POSTHOG_PERSONAL_API_KEY set it also says which saved PostHog insights read each event.
+# It never blocks a merge. Each run also leaves run.json, a plain summary for a web page, with its files.
+# A run that cannot read the model key (a pull request from Dependabot or a fork, or a key not set yet) or
+# finds no tool ends green with one notice and checks nothing. Runs stop after 10 minutes; a newer push to
+# the same pull request cancels the run before it.
+#
+# Your code is read on this runner and sent only to the model provider behind YOUR key.
+# The analytics key is only used for read requests. Add these under Settings > Secrets:
+#   AI_GATEWAY_API_KEY          a Vercel AI Gateway key (model calls are billed to you)
+#   POSTHOG_PERSONAL_API_KEY    optional. A read-only personal API key. Without it the check still runs; it just cannot say who reads an event.
+#   TRACKING_CHECK_SOURCE       the tool's git address; for a private tool repository, with a read-only token in it
+#                               (https://x-access-token:<token>@github.com/<owner>/<repo>.git). A public address can
+#                               be a variable instead.
+# and this under Settings > Variables:
+#   POSTHOG_PROJECT_ID          optional, with the key above
+name: Tracking check
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: tracking-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  tracking-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Pull requests from forks cannot read secrets, so skip them rather than fail.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Every value from the pull request (its title, body and branch names) reaches a script only through
+    # these environment variables, never pasted into the script's text.
+    env:
+      POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
+      POSTHOG_PROJECT_ID: ${{ vars.POSTHOG_PROJECT_ID }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      # optional repository variables; unset, the model every step uses is Terra at its price
+      # (in, cached in, out, US dollars per million tokens)
+      MODEL: ${{ vars.TRACKING_CHECK_MODEL || 'openai/gpt-6.1-terra' }}
+      PRICE: ${{ vars.TRACKING_CHECK_PRICE || '1,0.05,5' }}
+    steps:
+      # No key, no check: a Dependabot pull request gets no secrets, and a new install may not have set one.
+      - name: Check the model key is set
+        id: key
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+        run: |
+          if [ -z "$AI_GATEWAY_API_KEY" ]; then
+            echo "::notice::Tracking check skipped: AI_GATEWAY_API_KEY is not available to this run (not set yet, or a pull request from Dependabot or a fork). Nothing was checked."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.ready == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        if: steps.key.outputs.ready == 'true'
+        with:
+          node-version: 22
+      # The tool: a copy kept in this repository at .github/tracking-check (read from the base branch, so a
+      # pull request cannot change the tool that checks it), or else cloned from TRACKING_CHECK_SOURCE, a
+      # secret when the address carries a read-only token for a private repository, otherwise a variable.
+      # The address is never printed, and the token is dropped from the clone (which is never uploaded).
+      - name: Get the tool
+        id: tool
+        if: steps.key.outputs.ready == 'true'
+        env:
+          TRACKING_CHECK_SOURCE: ${{ secrets.TRACKING_CHECK_SOURCE || vars.TRACKING_CHECK_SOURCE }}
+        run: |
+          set +x
+          TOOL_REF="origin/$BASE_REF"
+          if git cat-file -e "$TOOL_REF:.github/tracking-check/cli/pr-check.mjs" 2>/dev/null; then
+            mkdir -p "$RUNNER_TEMP/tool-copy"
+            git archive "$TOOL_REF" .github/tracking-check | tar -x -C "$RUNNER_TEMP/tool-copy"
+            mv "$RUNNER_TEMP/tool-copy/.github/tracking-check" "$RUNNER_TEMP/tracking-check"
+            echo "Tool taken from .github/tracking-check in this repository."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$TRACKING_CHECK_SOURCE" ]; then
+            echo "::notice::Tracking check skipped: no tool found. Add it at .github/tracking-check on the base branch, or set TRACKING_CHECK_SOURCE (a secret or a variable) to its git address. Nothing was checked."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git clone --quiet --depth 1 "$TRACKING_CHECK_SOURCE" "$RUNNER_TEMP/tracking-check" > /dev/null 2>&1; then
+            echo "Could not fetch the tool from TRACKING_CHECK_SOURCE: check the address and that its token can read the repository."
+            exit 1
+          fi
+          git -C "$RUNNER_TEMP/tracking-check" remote remove origin
+          echo "Tool fetched at $(git -C "$RUNNER_TEMP/tracking-check" rev-parse --short HEAD)."
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Pull who reads each event (read-only)
+        if: steps.tool.outputs.ready == 'true' && env.POSTHOG_PERSONAL_API_KEY != ''
+        run: node "$RUNNER_TEMP/tracking-check/cli/readers-posthog.mjs" --project "$POSTHOG_PROJECT_ID" --out "$RUNNER_TEMP/readers.json"
+      # The check stops at 7 minutes so the comment and the run summary still get the job's last 3.
+      - name: Check the pull request
+        if: steps.tool.outputs.ready == 'true'
+        timeout-minutes: 7
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.txt"
+          READERS=""
+          if [ -f "$RUNNER_TEMP/readers.json" ]; then READERS="--readers=$RUNNER_TEMP/readers.json"; fi
+          set +e
+          node "$RUNNER_TEMP/tracking-check/cli/pr-check.mjs" --repo=. \
+            --base="origin/$BASE_REF" --head="$HEAD_SHA" \
+            --title="$PR_TITLE" --body-file="$RUNNER_TEMP/pr-body.txt" $READERS \
+            --model="$MODEL" --price="$PRICE" --max-usd=3 --max-fixes=2 --out="$RUNNER_TEMP/tracking-pr-check" \
+            2> "$RUNNER_TEMP/pr-check.err"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/pr-check.err" >&2
+          # exit 2 with "nothing to check" means no file differs from the base (for example the branch is
+          # already merged), and with "cannot check" that a commit is gone (the branch deleted or force-pushed
+          # since the run began): both a clean pass. Any other exit 2 is a setup problem (a missing model).
+          if [ "$code" -eq 2 ] && grep -qE '^(nothing to check|cannot check)' "$RUNNER_TEMP/pr-check.err"; then
+            echo "Nothing to check: $(grep -E '^(nothing to check|cannot check)' "$RUNNER_TEMP/pr-check.err" | head -n 1)"
+            # a run with nothing to read still leaves a clean record for run.json
+            mkdir -p "$RUNNER_TEMP/tracking-pr-check"
+            printf '{"changes":[{"findings":[]}],"finished_at":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/tracking-pr-check/backtest.json"
+            exit 0
+          fi
+          exit "$code"
+      # the summary comment, and each safe fix as a one-click suggestion on the diff (the same step /fix uses)
+      - name: Comment on the pull request
+        if: always() && steps.tool.outputs.ready == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/tracking-pr-check/review.json" ]; then echo "No review to post."; exit 0; fi
+          node "$RUNNER_TEMP/tracking-check/cli/post-review.mjs" --review="$RUNNER_TEMP/tracking-pr-check/review.json"
+      # run.json for the web page, written whatever the check found (status "error" if it did not finish).
+      # The guide is the base's copy, the one the check followed.
+      - name: Write the run summary
+        if: always() && steps.tool.outputs.ready == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/tracking-pr-check"
+          git show "origin/$BASE_REF:tracking/guide.md" > "$RUNNER_TEMP/base-guide.md" 2>/dev/null || : > "$RUNNER_TEMP/base-guide.md"
+          node "$RUNNER_TEMP/tracking-check/cli/ui-report.mjs" --kind=pr --out="$RUNNER_TEMP/tracking-pr-check" \
+            --repo="$GITHUB_REPOSITORY" --pr="$PR_NUMBER" --pr-title="$PR_TITLE" --branch="$HEAD_REF" --trigger=pull_request \
+            --guide="$RUNNER_TEMP/base-guide.md"
+      # fixes.json is each fix's raw edits as the model left them, before the checks place them: for
+      # tracing a suggestion that looks wrong
+      - name: Keep the review and the patch
+        if: always() && steps.tool.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracking-check-pr-${{ github.event.pull_request.number }}
+          path: |
+            ${{ runner.temp }}/tracking-pr-check/backtest.json
+            ${{ runner.temp }}/tracking-pr-check/review.json
+            ${{ runner.temp }}/tracking-pr-check/tracking-fix.patch
+            ${{ runner.temp }}/tracking-pr-check/run.json
+            ${{ runner.temp }}/tracking-pr-check/fixes.json
+          if-no-files-found: ignore

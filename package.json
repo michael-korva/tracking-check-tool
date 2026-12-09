@@ -1,0 +1,22 @@
+{
+  "name": "tracking-check",
+  "version": "0.1.0",
+  "description": "Checks every pull request for what it does to product-analytics numbers: broken or forgotten events, A/B test mistakes, and new features nothing counts. Writes the fix.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "tc": "cli/tc.mjs",
+    "tracking-check-pr": "cli/pr-check.mjs",
+    "tracking-check-post": "cli/post-review.mjs"
+  },
+  "files": [
+    "cli",
+    "github"
+  ],
+  "scripts": {
+    "test": "node eval/selftest-all.mjs"
+  }
+}

@@ -1,0 +1,316 @@
+# Tracking commands from a comment. Copy to .github/workflows/tracking-commands.yml next to
+# tracking-check.yml. A repository owner, member or collaborator writes one of these as a comment:
+#
+#   /fix               on a pull request (the comment is just `/fix`): write a fix for what the tracking check found (at most 2),
+#                      safety-checked, posted as one-click suggestions.
+#   /track <request>   on an issue or a pull request: set up a new event, e.g.
+#                      "/track how often people open the export menu". If the change passes the safety
+#                      checks it is pushed to a new branch and opened as a pull request.
+#   /ab <request>      the same for an A/B test on the repository's own experiment or flag system, e.g.
+#                      "/ab test the green Pay button against the current one".
+#
+# Anyone else's comment is ignored: these runs carry your model key. Comments arrive here as plain text
+# through environment variables, never pasted into a script. Your code is read on this runner and sent
+# only to the model provider behind YOUR key.
+#
+# On a pull request from a fork no command runs: the pull request is read (never checked out) and one reply
+# says so. /track writes the tracking without running the project's tests (a bare runner has none installed).
+#
+# Settings > Secrets: AI_GATEWAY_API_KEY, and TRACKING_CHECK_SOURCE (where the tool is cloned from; a
+# secret when the address carries a token, otherwise it can be a variable). Pull requests opened by this workflow use the default token, so GitHub does not start other
+# workflows on them by itself: open and close the pull request, or push to it, to run your CI.
+#
+# With no AI_GATEWAY_API_KEY, or no tool, the command ends green with one reply saying what to set up.
+# Each run stops after 10 minutes. Commands on the same issue or pull request run one at a time: one runs
+# and the next waits (GitHub keeps only the newest waiting run per pull request).
+name: Tracking commands
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+jobs:
+  command:
+    if: >-
+      (github.event.comment.body == '/fix' || startsWith(github.event.comment.body, '/fix ') ||
+       startsWith(github.event.comment.body, '/track ') || startsWith(github.event.comment.body, '/ab ')) &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    # per issue or pull request, on the job, so an ordinary comment (whose job is skipped) never takes a
+    # waiting command's place
+    concurrency:
+      group: tracking-commands-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Every value from the comment or the pull request reaches a script only through environment
+    # variables, never pasted into the script's text.
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NUMBER: ${{ github.event.issue.number }}
+      IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
+      PR_TITLE: ${{ github.event.issue.title }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      # optional repository variables; unset, the model every step uses is Terra at its price
+      # (in, cached in, out, US dollars per million tokens)
+      MODEL: ${{ vars.TRACKING_CHECK_MODEL || 'openai/gpt-6.1-terra' }}
+      PRICE: ${{ vars.TRACKING_CHECK_PRICE || '1,0.05,5' }}
+    steps:
+      - name: Read the command
+        id: cmd
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          first=$(printf '%s\n' "$BODY" | head -n 1 | tr -d '\r')
+          case "$first" in
+            /fix|/fix\ *) kind=fix; ask="" ;;
+            /track\ *) kind=track; ask="${first#/track }" ;;
+            /ab\ *) kind=ab; ask="${first#/ab }" ;;
+            *) kind=none; ask="" ;;
+          esac
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          {
+            echo "ask<<TRACKING_ASK_END"
+            printf '%s\n' "$ask"
+            echo "TRACKING_ASK_END"
+          } >> "$GITHUB_OUTPUT"
+      # The pull request is read, never checked out, before anything else: a command on a pull request from a
+      # fork stops here with one reply, so a fork's code is never checked out on a run that holds the key.
+      - name: Read the pull request
+        id: pr
+        if: env.IS_PR == 'true'
+        run: |
+          gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json baseRefName,headRefName,headRefOid,isCrossRepository,title,body > "$RUNNER_TEMP/pr.json"
+          node -e 'const p=require(process.argv[1]); for (const k of ["baseRefName","headRefName","headRefOid","isCrossRepository"]) console.log(`${k}=${p[k]}`)' "$RUNNER_TEMP/pr.json" >> "$GITHUB_OUTPUT"
+          node -e 'const p=require(process.argv[1]); require("fs").writeFileSync(process.argv[2], p.body || "")' "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/pr-body.txt"
+          if [ "$(node -p 'require(process.argv[1]).isCrossRepository' "$RUNNER_TEMP/pr.json")" = "true" ]; then
+            echo "::notice::Tracking command skipped: this pull request comes from a fork."
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "Tracking commands do not run on pull requests from forks, so nothing was done here. To add tracking, ask with \`/track\` or \`/ab\` on an issue and a new pull request will be opened."
+          fi
+      # No key, no run: one reply says what to set up, and the run ends green.
+      - name: Say what is happening
+        id: say
+        if: steps.pr.outputs.isCrossRepository != 'true'
+        env:
+          KIND: ${{ steps.cmd.outputs.kind }}
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+        run: |
+          if [ -z "$AI_GATEWAY_API_KEY" ]; then
+            echo "::notice::Tracking command skipped: AI_GATEWAY_API_KEY is not set in this repository's secrets."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "Tracking commands are not set up here yet: add AI_GATEWAY_API_KEY under Settings > Secrets, then ask again."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          case "$KIND" in
+            fix) msg="Writing a safe fix for the tracking issues on this pull request. This takes a few minutes." ;;
+            track) msg="Setting up the tracking you asked for. A pull request will follow if the change passes the safety checks." ;;
+            ab) msg="Setting up the A/B test tracking you asked for. A pull request will follow if the change passes the safety checks." ;;
+            *) exit 0 ;;
+          esac
+          gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "$msg"
+      - uses: actions/checkout@v4
+        if: steps.say.outputs.ready == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        if: steps.say.outputs.ready == 'true'
+        with:
+          node-version: 22
+      # The tool: a copy kept in this repository at .github/tracking-check (read from the default branch, so a
+      # pull request cannot change the tool that checks it), or else cloned from TRACKING_CHECK_SOURCE, a
+      # secret when the address carries a read-only token for a private repository, otherwise a variable.
+      # The address is never printed, and the token is dropped from the clone (which is never uploaded).
+      - name: Get the tool
+        id: tool
+        if: steps.say.outputs.ready == 'true'
+        env:
+          TRACKING_CHECK_SOURCE: ${{ secrets.TRACKING_CHECK_SOURCE || vars.TRACKING_CHECK_SOURCE }}
+        run: |
+          set +x
+          TOOL_REF="origin/$DEFAULT_BRANCH"
+          if git cat-file -e "$TOOL_REF:.github/tracking-check/cli/pr-check.mjs" 2>/dev/null; then
+            mkdir -p "$RUNNER_TEMP/tool-copy"
+            git archive "$TOOL_REF" .github/tracking-check | tar -x -C "$RUNNER_TEMP/tool-copy"
+            mv "$RUNNER_TEMP/tool-copy/.github/tracking-check" "$RUNNER_TEMP/tracking-check"
+            echo "Tool taken from .github/tracking-check in this repository."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$TRACKING_CHECK_SOURCE" ]; then
+            echo "::notice::Tracking command skipped: no tool at .github/tracking-check on $DEFAULT_BRANCH and no TRACKING_CHECK_SOURCE."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "Tracking commands are not set up here yet: add the tool at .github/tracking-check on the default branch, or set TRACKING_CHECK_SOURCE, then ask again."
+            exit 0
+          fi
+          if ! git clone --quiet --depth 1 "$TRACKING_CHECK_SOURCE" "$RUNNER_TEMP/tracking-check" > /dev/null 2>&1; then
+            echo "Could not fetch the tool from TRACKING_CHECK_SOURCE: check the address and that its token can read the repository."
+            exit 1
+          fi
+          git -C "$RUNNER_TEMP/tracking-check" remote remove origin
+          echo "Tool fetched at $(git -C "$RUNNER_TEMP/tracking-check" rev-parse --short HEAD)."
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Check out the pull request
+        if: steps.tool.outputs.ready == 'true' && env.IS_PR == 'true'
+        env:
+          BASE_REF: ${{ steps.pr.outputs.baseRefName }}
+        run: |
+          gh pr checkout "$NUMBER" --repo "$GITHUB_REPOSITORY"
+          git fetch origin "$BASE_REF"
+
+      # ---------- /fix ----------
+      # The fix stops at 7 minutes so posting it and the run summary still get the job's last 3.
+      - name: Write the fix
+        id: fix
+        if: steps.tool.outputs.ready == 'true' && steps.cmd.outputs.kind == 'fix'
+        timeout-minutes: 7
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+          BASE_REF: ${{ steps.pr.outputs.baseRefName }}
+          HEAD_SHA: ${{ steps.pr.outputs.headRefOid }}
+        run: |
+          if [ "$IS_PR" != "true" ]; then
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "\`/fix\` works on a pull request. Reply it on the pull request whose tracking you want fixed."
+            exit 0
+          fi
+          TITLE=$(node -p 'require(process.argv[1]).title' "$RUNNER_TEMP/pr.json")
+          set +e
+          node "$RUNNER_TEMP/tracking-check/cli/pr-check.mjs" --repo=. \
+            --base="origin/$BASE_REF" --head="$HEAD_SHA" \
+            --title="$TITLE" --body-file="$RUNNER_TEMP/pr-body.txt" --max-fixes=2 \
+            --model="$MODEL" --price="$PRICE" --max-usd=3 --out="$RUNNER_TEMP/tracking-pr-check" \
+            2> "$RUNNER_TEMP/pr-check.err"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/pr-check.err" >&2
+          if [ "$code" -eq 2 ] && grep -q '^nothing to check' "$RUNNER_TEMP/pr-check.err"; then
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "Nothing to fix: no file in this pull request differs from its base."
+            exit 0
+          fi
+          if [ "$code" -eq 2 ] && grep -q '^cannot check' "$RUNNER_TEMP/pr-check.err"; then
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "Nothing to fix: this pull request's latest commit is not here any more (its branch was deleted or force-pushed). Reply \`/fix\` again after the next push."
+            exit 0
+          fi
+          exit "$code"
+      - name: Post the fix on the pull request
+        if: steps.tool.outputs.ready == 'true' && steps.cmd.outputs.kind == 'fix' && env.IS_PR == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/tracking-pr-check/review.json" ]; then echo "No review to post."; exit 0; fi
+          node "$RUNNER_TEMP/tracking-check/cli/post-review.mjs" --review="$RUNNER_TEMP/tracking-pr-check/review.json" --pr="$NUMBER"
+      - name: Write the fix run summary
+        if: always() && steps.tool.outputs.ready == 'true' && steps.cmd.outputs.kind == 'fix' && env.IS_PR == 'true'
+        env:
+          BASE_REF: ${{ steps.pr.outputs.baseRefName }}
+          HEAD_REF: ${{ steps.pr.outputs.headRefName }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tracking-pr-check"
+          git show "origin/$BASE_REF:tracking/guide.md" > "$RUNNER_TEMP/base-guide.md" 2>/dev/null || : > "$RUNNER_TEMP/base-guide.md"
+          node "$RUNNER_TEMP/tracking-check/cli/ui-report.mjs" --kind=pr --out="$RUNNER_TEMP/tracking-pr-check" \
+            --repo="$GITHUB_REPOSITORY" --pr="$NUMBER" --pr-title="$PR_TITLE" --branch="$HEAD_REF" --trigger=comment_fix \
+            --guide="$RUNNER_TEMP/base-guide.md"
+      - name: Keep the fix
+        if: always() && steps.tool.outputs.ready == 'true' && steps.cmd.outputs.kind == 'fix'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracking-fix-${{ github.event.issue.number }}
+          path: |
+            ${{ runner.temp }}/tracking-pr-check/review.json
+            ${{ runner.temp }}/tracking-pr-check/tracking-fix.patch
+            ${{ runner.temp }}/tracking-pr-check/run.json
+            ${{ runner.temp }}/tracking-pr-check/fixes.json
+          if-no-files-found: ignore
+
+      # ---------- /track and /ab ----------
+      # The request stops at 7 minutes so opening its pull request and the run summary still get the last 3.
+      - name: Set up the tracking
+        id: track
+        if: steps.tool.outputs.ready == 'true' && (steps.cmd.outputs.kind == 'track' || steps.cmd.outputs.kind == 'ab')
+        timeout-minutes: 7
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+          KIND: ${{ steps.cmd.outputs.kind }}
+          ASK: ${{ steps.cmd.outputs.ask }}
+        run: |
+          EXP=""
+          if [ "$KIND" = "ab" ]; then EXP="--experiment"; fi
+          set +e
+          # --no-tests: this runner has none of the project's dependencies or test runners installed, so the
+          # tracking is written and safety-checked without running anything
+          node "$RUNNER_TEMP/tracking-check/cli/tc.mjs" track --repo=. --ask="$ASK" $EXP --no-tests --auto-approve \
+            --model="$MODEL" --price="$PRICE" --max-usd=2 --out="$RUNNER_TEMP/tracking-track"
+          set -e
+          if [ -n "$(git status --porcelain)" ]; then echo "written=true" >> "$GITHUB_OUTPUT"; else echo "written=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Open a pull request with the tracking
+        id: open
+        if: steps.track.outputs.written == 'true'
+        env:
+          ASK: ${{ steps.cmd.outputs.ask }}
+          KIND: ${{ steps.cmd.outputs.kind }}
+        run: |
+          slug=$(printf '%s' "$ASK" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-40 | sed -E 's/-+$//')
+          branch="tracking/${slug:-request}-${GITHUB_RUN_ID}"
+          into=$(git rev-parse --abbrev-ref HEAD)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add -A
+          git commit -q -m "Tracking: $ASK"
+          git push -q origin "$branch"
+          node -e '
+            const r = require(process.argv[1]);
+            const kind = process.argv[2] === "ab" ? "the A/B test tracking" : "the tracking";
+            const lines = [`This adds ${kind} asked for in #${process.env.NUMBER}: "${process.env.ASK}".`, ""];
+            if (r.card?.events?.length) { lines.push("What is counted:"); for (const e of r.card.events) lines.push(`- \`${e.event}\`: ${e.counts}`); lines.push(""); }
+            if (r.one_pass?.summary) lines.push(`What changed: ${r.one_pass.summary}`, "");
+            lines.push(r.why || "Checked without running: it passed the safety checks.", "", "Run your own build and CI before merging. This change was not built or run here.");
+            require("fs").writeFileSync(process.argv[3], lines.join("\n"));
+          ' "$RUNNER_TEMP/tracking-track/track-result.json" "$KIND" "$RUNNER_TEMP/pr-body.md"
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$into" --head "$branch" --title "Tracking: $ASK" --body-file "$RUNNER_TEMP/pr-body.md")
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "Done: $url"
+      - name: Say why nothing was written
+        if: (steps.cmd.outputs.kind == 'track' || steps.cmd.outputs.kind == 'ab') && steps.track.outputs.written == 'false'
+        run: |
+          f="$RUNNER_TEMP/tracking-track/track-result.json"
+          if [ ! -f "$f" ]; then
+            gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "The request could not be run. The workflow log says why."
+            exit 0
+          fi
+          node -e '
+            const r = require(process.argv[1]);
+            const why = String(r.why || "").trim();
+            const msg =
+              r.state === "already counted" ? `This is already tracked: ${r.card?.already || why}` :
+              r.state === "no experiment system" ? `No A/B test or feature-flag system was found in this repository, so nothing was set up. ${why}` :
+              `Nothing was written: this needs a quick human check. ${why || r.state}`;
+            require("fs").writeFileSync(process.argv[2], msg.trim());
+          ' "$f" "$RUNNER_TEMP/reply.md"
+          gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/reply.md"
+      # run.json for the web page: the request's outcome, and the branch of the pull request it opened
+      - name: Write the tracking run summary
+        if: always() && steps.tool.outputs.ready == 'true' && (steps.cmd.outputs.kind == 'track' || steps.cmd.outputs.kind == 'ab')
+        env:
+          KIND: ${{ steps.cmd.outputs.kind }}
+          BRANCH: ${{ steps.open.outputs.branch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tracking-track"
+          # on a pull request, its number and title; on an issue, neither (the issue's title is not a PR title)
+          if [ "$IS_PR" = "true" ]; then PR_NUM="$NUMBER"; else PR_NUM=""; PR_TITLE=""; fi
+          node "$RUNNER_TEMP/tracking-check/cli/ui-report.mjs" --kind=track --out="$RUNNER_TEMP/tracking-track" \
+            --repo="$GITHUB_REPOSITORY" --pr="$PR_NUM" --pr-title="$PR_TITLE" --branch="$BRANCH" --trigger="comment_$KIND" --guide=tracking/guide.md
+      - name: Keep the tracking result
+        if: always() && steps.tool.outputs.ready == 'true' && (steps.cmd.outputs.kind == 'track' || steps.cmd.outputs.kind == 'ab')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracking-${{ steps.cmd.outputs.kind }}-${{ github.event.issue.number }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/tracking-track/track-result.json
+            ${{ runner.temp }}/tracking-track/card.json
+            ${{ runner.temp }}/tracking-track/run.json
+          if-no-files-found: ignore
+      - name: Say that the command failed
+        if: failure()
+        run: gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "The command could not finish. The workflow log for this run says why."
