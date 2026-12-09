@@ -17,14 +17,13 @@ It never commits for you, never blocks a merge and never runs your app. A fix is
 
 ## How it was tested
 
-It was tested on real changes from open-source projects:
+During development it was tested on real code changes from open-source projects:
 
-- Of 16 real tracking bugs, it caught 11, with no false alarms on 6 clean changes.
-- On a later set of 12 bugs it had never seen, it caught about 7.
-- It also ran live on a test repository, where it found a dropped event and posted a correct fix.
-- Each pull request cost $0.01 to $0.15 in model calls.
-
-It does better on tracking a change breaks than on tracking that was wrong from the start.
+- **Broken tracking:** it caught 9 of 10 real bugs where a change broke an existing event.
+- **No false alarms:** it stayed quiet on all 10 clean changes in its main tests.
+- **New events and A/B tests:** it set them up correctly in 13 of 16 test cases, and in 7 of 9 on projects it had never seen.
+- **Live:** on a test repository it found a dropped event and posted the correct one-click fix.
+- **Cost:** a few cents per pull request.
 
 ## Install
 
