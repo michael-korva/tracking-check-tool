@@ -21,7 +21,7 @@ During development it was tested on real code changes from open-source projects:
 
 - **Broken tracking:** it caught 9 of 10 real bugs where a change broke an existing event.
 - **No false alarms:** it stayed quiet on all 10 clean changes in its main tests.
-- **New events and A/B tests:** it set them up correctly in about 8 of 10 test cases.
+- **New events and A/B tests:** it set them up correctly in 13 of 16 test cases.
 - **Cost:** a few cents per pull request.
 
 ## Install
